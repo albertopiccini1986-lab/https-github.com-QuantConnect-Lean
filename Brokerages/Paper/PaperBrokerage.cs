@@ -16,10 +16,13 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using QuantConnect.Brokerages.Backtesting;
 using QuantConnect.Interfaces;
+using QuantConnect.Logging;
 using QuantConnect.Packets;
 using QuantConnect.Securities;
+using QuantConnect.Securities.Future;
 
 namespace QuantConnect.Brokerages.Paper
 {
@@ -28,6 +31,10 @@ namespace QuantConnect.Brokerages.Paper
     /// </summary>
     public class PaperBrokerage : BacktestingBrokerage
     {
+        // BZN27 expired on May 31 2027 until the May 31 bank holiday was added to the calendar, it expires on May 28 since
+        private static readonly Symbol _legacyBrentJuly2027 = Symbol.CreateFuture(Futures.Energy.BrentLastDayFinancial, Market.NYMEX, new DateTime(2027, 5, 31));
+        private static readonly DateTime _brentJuly2027Expiry = new DateTime(2027, 5, 28);
+
         private DateTime _lastScanTime;
         private readonly LiveNodePacket _job;
 
@@ -62,7 +69,36 @@ namespace QuantConnect.Brokerages.Paper
         /// <returns>The current holdings from the account</returns>
         public override List<Holding> GetAccountHoldings()
         {
-            return base.GetAccountHoldings(_job.BrokerageData, Algorithm.Securities.Values);
+            var holdings = base.GetAccountHoldings(_job.BrokerageData, Algorithm.Securities.Values);
+            MoveLegacyBrentJuly2027Holdings(holdings);
+            return holdings;
+        }
+
+        /// <summary>
+        /// Moves the holdings saved on the July 2027 Brent contract's former expiry to the contract the current calendar resolves,
+        /// unless that contract has a saved holding of its own or a saved option still delivers against the former one
+        /// </summary>
+        private static void MoveLegacyBrentJuly2027Holdings(List<Holding> holdings)
+        {
+            if (!holdings.Any(holding => holding.Symbol == _legacyBrentJuly2027)
+                || holdings.Any(holding => holding.Symbol.HasUnderlying && holding.Symbol.Underlying == _legacyBrentJuly2027))
+            {
+                return;
+            }
+
+            // Resolved from the saved identifier's own market and expiry rule: a ticker lookup could pick another market listing BZ
+            var expiry = FuturesExpiryFunctions.FuturesExpiryFunction(_legacyBrentJuly2027)(new DateTime(2027, 7, 1));
+            var current = Symbol.CreateFuture(_legacyBrentJuly2027.ID.Symbol, _legacyBrentJuly2027.ID.Market, expiry);
+            if (expiry.Date != _brentJuly2027Expiry || holdings.Any(holding => holding.Symbol == current))
+            {
+                return;
+            }
+
+            foreach (var holding in holdings.Where(holding => holding.Symbol == _legacyBrentJuly2027))
+            {
+                Log.Trace($"PaperBrokerage.GetAccountHoldings(): moving the saved {_legacyBrentJuly2027.ID} holding to {current.ID}, the July 2027 contract under the current calendar");
+                holding.Symbol = current;
+            }
         }
 
         /// <summary>

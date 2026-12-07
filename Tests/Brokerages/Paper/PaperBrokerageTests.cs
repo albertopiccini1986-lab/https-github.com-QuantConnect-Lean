@@ -16,8 +16,10 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Threading;
+using Newtonsoft.Json.Linq;
 using NUnit.Framework;
 using QuantConnect.Orders;
 using QuantConnect.Brokerages;
@@ -433,6 +435,188 @@ namespace QuantConnect.Tests.Brokerages.Paper
             Assert.IsTrue(algorithm.Portfolio.CashBook.ContainsKey("BNFCR"));
             Assert.IsTrue(algorithm.Portfolio.CashBook.ContainsKey("TEST"));
             Assert.IsFalse(algorithm.Portfolio.CashBook.ContainsKey("EUR"));
+        }
+
+        // BZN27 expired on May 31 2027 until the May 31 bank holiday was added to the calendar, it expires on May 28 since
+        [TestCase("2027-05-31", "2027-05-28", TestName = "MovesAHoldingSavedOnAnExpiryTheCalendarNowCloses")]
+        [TestCase("2027-05-28", "2027-05-28", TestName = "KeepsAHoldingSavedOnTheCurrentExpiry")]
+        [TestCase("2027-05-27", "2027-05-27", TestName = "KeepsAHoldingSavedOnAnExpiryTheCalendarKeepsOpen")]
+        // July 5 2027 is a bank holiday too, but no BZ contract was saved there under the former calendar
+        [TestCase("2027-07-05", "2027-07-05", TestName = "KeepsAHoldingSavedOnAnotherClosedExpiry")]
+        public void RestoresSavedFutureHoldingsOnTheCurrentCalendarsExpiry(string savedExpiry, string expectedExpiry)
+        {
+            var resolved = SymbolRepresentation.ParseFutureSymbol("BZN27");
+            Assert.AreEqual(new DateTime(2027, 5, 28), resolved.ID.Date);
+
+            var saved = Symbol.CreateFuture("BZ", Market.NYMEX, Parse.DateTimeExact(savedExpiry, "yyyy-MM-dd"));
+            var holdings = GetSavedAccountHoldings(new Holding { Symbol = saved, Quantity = 2, AveragePrice = 70 });
+
+            var holding = holdings.Single();
+            Assert.AreEqual(Symbol.CreateFuture("BZ", Market.NYMEX, Parse.DateTimeExact(expectedExpiry, "yyyy-MM-dd")), holding.Symbol);
+            Assert.AreEqual(2, holding.Quantity);
+            Assert.AreEqual(70, holding.AveragePrice);
+        }
+
+        [Test]
+        public void MovesEveryHoldingRowSavedOnTheFormerExpiryToOnePosition()
+        {
+            var resolved = SymbolRepresentation.ParseFutureSymbol("BZN27");
+            var saved = Symbol.CreateFuture("BZ", Market.NYMEX, new DateTime(2027, 5, 31));
+
+            var holdings = GetSavedAccountHoldings(
+                new Holding { Symbol = saved, Quantity = 2, AveragePrice = 70 },
+                new Holding { Symbol = saved, Quantity = 2, AveragePrice = 70 });
+
+            Assert.AreEqual(2, holdings.Count);
+            Assert.IsTrue(holdings.All(holding => holding.Symbol == resolved && holding.Quantity == 2));
+        }
+
+        [Test]
+        public void KeepsOtherFutureHoldingsSavedOnAClosedExpiry()
+        {
+            // June 18 2027 is a bank holiday for ES, the expiry of its June 2027 contract, which a saved option can deliver
+            var saved = Symbol.CreateFuture(Futures.Indices.SP500EMini, Market.CME, new DateTime(2027, 6, 18));
+            var option = Symbol.CreateOption(saved, Market.CME, OptionStyle.American, OptionRight.Put, 5000, new DateTime(2027, 6, 18));
+
+            var holdings = GetSavedAccountHoldings(
+                new Holding { Symbol = saved, Quantity = 1, AveragePrice = 5000 },
+                new Holding { Symbol = option, Quantity = 1, AveragePrice = 10 });
+
+            Assert.AreEqual(saved, holdings[0].Symbol);
+            Assert.AreEqual(option, holdings[1].Symbol);
+            Assert.AreEqual(saved, holdings[1].Symbol.Underlying);
+        }
+
+        [Test]
+        public void KeepsAHoldingSavedOnAnExpiryTheCalendarNowClosesWhenTheCurrentExpiryHasItsOwn()
+        {
+            var resolved = SymbolRepresentation.ParseFutureSymbol("BZN27");
+            var saved = Symbol.CreateFuture("BZ", Market.NYMEX, new DateTime(2027, 5, 31));
+
+            var holdings = GetSavedAccountHoldings(
+                new Holding { Symbol = saved, Quantity = 2, AveragePrice = 70 },
+                new Holding { Symbol = resolved, Quantity = -1, AveragePrice = 72 });
+
+            Assert.AreEqual(2, holdings.Count);
+            Assert.AreEqual(2, holdings.Single(holding => holding.Symbol == saved).Quantity);
+            Assert.AreEqual(-1, holdings.Single(holding => holding.Symbol == resolved).Quantity);
+        }
+
+        [Test]
+        public void KeepsAHoldingSavedOnTheFormerExpiryWhenASavedOptionDeliversAgainstIt()
+        {
+            var saved = Symbol.CreateFuture("BZ", Market.NYMEX, new DateTime(2027, 5, 31));
+            var option = Symbol.CreateOption(saved, Market.NYMEX, OptionStyle.American, OptionRight.Put, 75, new DateTime(2027, 5, 26));
+
+            var holdings = GetSavedAccountHoldings(
+                new Holding { Symbol = saved, Quantity = 1, AveragePrice = 70 },
+                new Holding { Symbol = option, Quantity = 1, AveragePrice = 5 });
+
+            Assert.AreEqual(saved, holdings[0].Symbol);
+            Assert.AreEqual(option, holdings[1].Symbol);
+            Assert.AreEqual(saved, holdings[1].Symbol.Underlying);
+        }
+
+        [TestCase(false, TestName = "RestoresOtherHoldingsWithoutBrentSymbolProperties")]
+        [TestCase(true, TestName = "MovesAHoldingSavedOnTheFormerExpiryWithoutBrentSymbolProperties")]
+        public void RestoresSavedHoldingsWithoutBrentSymbolProperties(bool saveBrent)
+        {
+            RestoresSavedHoldingsWithSymbolProperties(
+                lines => lines.Where(line => !line.StartsWith("nymex,BZ,future,", StringComparison.OrdinalIgnoreCase)),
+                () => Assert.IsNull(SymbolRepresentation.ParseFutureSymbol("BZN27")),
+                saveBrent);
+        }
+
+        [TestCase(false, TestName = "RestoresOtherHoldingsWhenAnotherMarketListsBrentFirst")]
+        [TestCase(true, TestName = "MovesAHoldingSavedOnTheFormerExpiryWithinNymexWhenAnotherMarketListsBrentFirst")]
+        public void RestoresSavedHoldingsWhenAnotherMarketListsBrentFirst(bool saveBrent)
+        {
+            RestoresSavedHoldingsWithSymbolProperties(
+                lines => lines.SelectMany(line => line.StartsWith("nymex,BZ,future,", StringComparison.OrdinalIgnoreCase)
+                    ? new[] { Market.ICE + line.Substring(Market.NYMEX.Length), line }
+                    : new[] { line }),
+                () =>
+                {
+                    Assert.IsTrue(SymbolPropertiesDatabase.FromDataFolder().TryGetMarket("BZ", SecurityType.Future, out var market));
+                    Assert.AreEqual(Market.ICE, market);
+                },
+                saveBrent);
+        }
+
+        private static void RestoresSavedHoldingsWithSymbolProperties(Func<IEnumerable<string>, IEnumerable<string>> editDatabase,
+            Action assertDatabase, bool saveBrent)
+        {
+            var spy = Symbols.SPY;
+            var savedBrent = Symbol.CreateFuture("BZ", Market.NYMEX, new DateTime(2027, 5, 31));
+            var currentBrent = Symbol.CreateFuture("BZ", Market.NYMEX, new DateTime(2027, 5, 28));
+            var savedHoldings = new List<Holding> { new Holding { Symbol = spy, Quantity = 10, AveragePrice = 500 } };
+            if (saveBrent)
+            {
+                savedHoldings.Add(new Holding { Symbol = savedBrent, Quantity = 2, AveragePrice = 70 });
+            }
+
+            var file = Path.GetTempFileName();
+            try
+            {
+                var path = Path.Combine(Globals.GetDataFolderPath("symbol-properties"), "symbol-properties-database.csv");
+                File.WriteAllLines(file, editDatabase(File.ReadLines(path)));
+                CustomSymbolPropertiesDatabase.UseAsDataFolderDatabase(file);
+                assertDatabase();
+
+                var holdings = GetSavedAccountHoldings(savedHoldings.ToArray());
+
+                Assert.AreEqual(savedHoldings.Count, holdings.Count);
+                Assert.AreEqual(10, holdings.Single(holding => holding.Symbol == spy).Quantity);
+                if (saveBrent)
+                {
+                    var brent = holdings.Single(holding => holding.Symbol != spy);
+                    Assert.AreEqual(currentBrent, brent.Symbol);
+                    Assert.AreEqual(2, brent.Quantity);
+                    Assert.AreEqual(70, brent.AveragePrice);
+                }
+            }
+            finally
+            {
+                SymbolPropertiesDatabase.Reset();
+                File.Delete(file);
+            }
+        }
+
+        private static List<Holding> GetSavedAccountHoldings(params Holding[] savedHoldings)
+        {
+            var algorithm = new AlgorithmStub(new MockDataFeed());
+            var job = new LiveNodePacket();
+            job.BrokerageData["live-holdings"] = SerializeSavedHoldings(savedHoldings);
+            using var brokerage = new PaperBrokerage(algorithm, job);
+            return brokerage.GetAccountHoldings();
+        }
+
+        /// <summary>
+        /// Serializes holdings the way a live deployment saves them, symbol included
+        /// </summary>
+        internal static string SerializeSavedHoldings(params Holding[] holdings)
+        {
+            return new JArray(holdings.Select(holding => new JObject
+            {
+                ["symbol"] = JToken.FromObject(holding.Symbol),
+                ["quantity"] = holding.Quantity,
+                ["averagePrice"] = holding.AveragePrice
+            })).ToString();
+        }
+
+        private class CustomSymbolPropertiesDatabase : SymbolPropertiesDatabase
+        {
+            private CustomSymbolPropertiesDatabase(string file) : base(file)
+            {
+            }
+
+            public static void UseAsDataFolderDatabase(string file)
+            {
+                lock (DataFolderDatabaseLock)
+                {
+                    DataFolderDatabase = new CustomSymbolPropertiesDatabase(file);
+                }
+            }
         }
 
         internal class TestBrokerage : BacktestingBrokerage
